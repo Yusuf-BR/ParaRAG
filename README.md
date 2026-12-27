@@ -46,9 +46,9 @@ score = Σ over query words in the chunk of (1 + ln tf) · ln(1 + N / df)  /  �
 
 `tf`: occurrences in the chunk, `df`: chunks containing the word, `N`: total chunks.
 
-**Protocol.** Each TCP message is a 4-byte length header followed by a pickled object. Messages are `load` and `search`.
+**Protocol.** Each TCP message is a 4-byte big-endian length header followed by a UTF-8 JSON payload, with a 10 MiB payload limit. Messages are validated before use: malformed JSON, unknown commands, invalid numeric ranges, and invalid Unicode text are rejected without crashing a shard. Searches use `search`; small loads use `load`, while large loads are staged and sent in bounded messages with `load_begin`, `load_chunks`, `load_df`, `load_commit`, and `load_abort` so no message exceeds the size limit.
 
-**Failures.** A shard that refuses the connection or times out (2 s) is reported as unreachable. `/revive` restarts dead shard processes and reloads their slice.
+**Failures.** A shard that refuses the connection or does not answer before the timeout (2 s by default) is reported as unreachable. Loading is transactional: the master stages data in bounded chunks and only swaps in the new index after every shard commits. If a load fails, the master attempts to restore the previous committed index on every shard. If an initial load fails or rollback cannot be completed, the cluster becomes unusable and refuses searches and revives until it is recreated or cleanly reloaded. `/revive` restarts dead shard processes and reloads their slice using the same chunked loading path.
 
 ## Getting started
 
@@ -126,7 +126,7 @@ The benchmark measures serial vs. threads vs. processes (the GIL), ingestion spe
 
 ## Limitations
 
-- All shards run on one machine. Messages use `pickle`, which is unsafe with untrusted peers, so do not expose the ports to a network without replacing it.
+- All shards run on one machine. The JSON protocol avoids pickle code execution, but it is unauthenticated and unencrypted, so keep the localhost ports private and do not expose them to a network. Each individual message is limited to 10 MiB; chunks and document frequencies are batched, but a single chunk that cannot fit within the limit is rejected rather than truncated.
 - No replication: a dead shard's chunks are unavailable until revived.
 - Retrieval is keyword-based (no embeddings), so synonyms and cross-language queries may not match.
 - No OCR: scanned, image-only PDFs yield no text.

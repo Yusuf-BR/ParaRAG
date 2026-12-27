@@ -1,64 +1,379 @@
 """The master: starts shards, spreads the corpus, scatters queries, gathers and merges answers."""
-import multiprocessing as mp, queue, socket, threading, time
-from net import send_msg, recv_msg
-from shard import serve, doc_freq
+import json, multiprocessing as mp, queue, secrets, socket, threading, time, traceback
+from net import MAX_MESSAGE_SIZE, encode_message, send_msg, recv_msg, ProtocolError
+from shard import serve, doc_freq, MAX_CHUNKS
+
+class _ScatterContext:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.cancel = threading.Event()
+        self.lock = threading.Lock()
+        self.sockets = set()
+
+_scatter_local = threading.local()
+
+def _validate_search_args(query, k):
+    if not isinstance(query, str):
+        raise ValueError("query must be a string")
+    try:
+        query.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("query must contain valid UTF-8 text") from exc
+    if not isinstance(k, int) or isinstance(k, bool) or k <= 0 or k > MAX_CHUNKS:
+        raise ValueError(f"k must be an integer between 1 and {MAX_CHUNKS}")
+    try:
+        size = len(encode_message(("search", query, k)))
+    except ProtocolError as exc:
+        raise ValueError("search request cannot be encoded") from exc
+    if size > MAX_MESSAGE_SIZE:
+        raise ValueError("search query is too large")
 
 class Cluster:
     def __init__(self, n_shards, base_port=5000, timeout=2.0):
         self.ports = [base_port + i for i in range(n_shards)]
         self.timeout = timeout
-        self.procs = [self._start(p) for p in self.ports]
         self.parts, self.df, self.n = [], {}, 0
+        self._has_index = False
+        self._usable = True
+        self._lock = threading.RLock()
+        self.procs = []
+        try:
+            for port in self.ports:
+                self.procs.append(self._start(port))
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _proc_alive(proc):
+        try:
+            return proc.is_alive()
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _stop_and_close(proc):
+        if Cluster._proc_alive(proc):
+            proc.terminate()
+        try:
+            proc.join()
+        except (ValueError, AssertionError):
+            return
+        try:
+            proc.close()
+        except ValueError:
+            pass
 
     def _start(self, port):
-        proc = mp.Process(target=serve, args=(port,), daemon=True)
-        proc.start()
-        for _ in range(100):                                   # wait until the shard accepts connections
+        recv_conn, send_conn = mp.Pipe(duplex=False)
+        proc = mp.Process(target=serve, args=(port, self.timeout, send_conn), daemon=True)
+        try:
+            proc.start()
+        except BaseException:
+            recv_conn.close()
+            send_conn.close()
             try:
-                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-                return proc
-            except OSError:
-                time.sleep(0.05)
+                proc.close()
+            except ValueError:
+                pass
+            raise
+        send_conn.close()
+        ready = False
+        wait_error = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                remaining = max(0.0, deadline - time.monotonic())
+                if recv_conn.poll(min(0.05, remaining)):
+                    try:
+                        ready = recv_conn.recv() == "ready"
+                    except (EOFError, OSError):
+                        ready = False
+                    break
+                if not proc.is_alive():
+                    if recv_conn.poll(0):
+                        try:
+                            ready = recv_conn.recv() == "ready"
+                        except (EOFError, OSError):
+                            ready = False
+                    break
+        except Exception as exc:
+            wait_error = exc
+        finally:
+            recv_conn.close()
+        if wait_error is None and ready and proc.is_alive():
+            return proc
+        self._stop_and_close(proc)
+        if wait_error is not None:
+            raise RuntimeError(f"shard on port {port} did not start") from wait_error
         raise RuntimeError(f"shard on port {port} did not start")
 
     def _call(self, port, msg):
-        with socket.create_connection(("127.0.0.1", port), timeout=self.timeout) as s:
-            send_msg(s, msg)
-            return recv_msg(s)
+        ctx = getattr(_scatter_local, "context", None)
+        deadline = ctx.deadline if ctx is not None else time.monotonic() + self.timeout
+
+        def remaining(stage):
+            if ctx is not None and ctx.cancel.is_set():
+                raise ConnectionError("scattered call cancelled")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"timed out {stage}")
+            return left
+
+        left = remaining("before connecting")
+        with socket.create_connection(("127.0.0.1", port), timeout=min(self.timeout, left)) as s:
+            if ctx is not None:
+                with ctx.lock:
+                    if ctx.cancel.is_set():
+                        raise ConnectionError("scattered call cancelled")
+                    ctx.sockets.add(s)
+            try:
+                s.settimeout(remaining("before sending message"))
+                send_msg(s, msg)
+                return recv_msg(s, timeout=remaining("before receiving reply"))
+            finally:
+                if ctx is not None:
+                    with ctx.lock:
+                        ctx.sockets.discard(s)
+
+    @staticmethod
+    def _cancel_scatter(ctx):
+        ctx.cancel.set()
+        with ctx.lock:
+            sockets = list(ctx.sockets)
+        for s in sockets:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _scatter_pairs(self, pairs):
+        out = queue.Queue()
+        ctx = _ScatterContext(time.monotonic() + self.timeout)
+        def ask(port, msg):
+            _scatter_local.context = ctx
+            result = None
+            try:
+                result = self._call(port, msg)
+            except (OSError, EOFError, ProtocolError):
+                result = None
+            except Exception:
+                traceback.print_exc()
+                result = None
+            finally:
+                _scatter_local.context = None
+                out.put((port, result))
+        pairs = list(pairs)
+        threads = [(port, threading.Thread(target=ask, args=(port, msg))) for port, msg in pairs]
+        started = []
+        start_failed = False
+        for port, t in threads:
+            try:
+                t.start()
+            except Exception:
+                traceback.print_exc()
+                start_failed = True
+                break
+            started.append((port, t))
+        if start_failed:
+            self._cancel_scatter(ctx)
+        deadline = ctx.deadline + 0.25
+        for _, t in started:
+            t.join(max(0.0, deadline - time.monotonic()))
+        if any(t.is_alive() for _, t in started):
+            self._cancel_scatter(ctx)
+            for _, t in started:
+                if t.is_alive():
+                    t.join()
+        replies = {port: None for port, _ in threads}
+        while True:
+            try:
+                port, result = out.get_nowait()
+            except queue.Empty:
+                break
+            replies[port] = result
+        return replies
 
     def _scatter(self, msgs):
         """One thread per shard (waiting on sockets = I/O, so threads are enough). None = shard failed."""
-        out = queue.Queue()
-        def ask(port, msg):
-            try:
-                out.put((port, self._call(port, msg)))
-            except (OSError, EOFError):
-                out.put((port, None))
-        threads = [threading.Thread(target=ask, args=(p, m)) for p, m in zip(self.ports, msgs)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        return dict(out.get() for _ in threads)
+        return self._scatter_pairs(zip(self.ports, msgs))
+
+    def _chunk_batches(self, load_id, chunks):
+        make_msg = lambda batch: ("load_chunks", load_id, batch)
+        base_size = len(encode_message(make_msg([])))
+        batches, current, estimated = [], [], base_size
+        for chunk in chunks:
+            item_size = len(json.dumps(chunk, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+            addition = item_size + (1 if current else 0)
+            if current and estimated + addition > MAX_MESSAGE_SIZE:
+                batches.append(current)
+                current, estimated = [chunk], base_size + item_size
+            else:
+                current.append(chunk)
+                estimated += addition
+        if current:
+            batches.append(current)
+        for batch in batches:
+            if len(encode_message(make_msg(batch))) > MAX_MESSAGE_SIZE:
+                raise ProtocolError("individual chunk exceeds maximum message size")
+        return batches
+
+    def _df_batches(self, load_id, df):
+        make_msg = lambda batch: ("load_df", load_id, batch)
+        base_size = len(encode_message(make_msg({})))
+        batches, current, estimated = [], {}, base_size
+        for word, count in df.items():
+            entry_size = len(json.dumps({word: count}, ensure_ascii=True, separators=(",", ":")).encode("ascii")) - 2
+            addition = entry_size + (1 if current else 0)
+            if current and estimated + addition > MAX_MESSAGE_SIZE:
+                batches.append(current)
+                current, estimated = {word: count}, base_size + entry_size
+            else:
+                current[word] = count
+                estimated += addition
+        if current:
+            batches.append(current)
+        for batch in batches:
+            if len(encode_message(make_msg(batch))) > MAX_MESSAGE_SIZE:
+                raise ProtocolError("individual df entry exceeds maximum message size")
+        return batches
+
+    def _send_to_indices(self, indices, message_for):
+        pairs = [(self.ports[i], message_for(i)) for i in indices]
+        if not pairs:
+            return []
+        replies = self._scatter_pairs(pairs)
+        return [i for i in indices if replies.get(self.ports[i]) != "ok"]
+
+    def _abort_load(self, load_id, indices):
+        pairs = [(self.ports[i], ("load_abort", load_id)) for i in indices]
+        if pairs:
+            self._scatter_pairs(pairs)
+
+    def _load_selected(self, indices, parts, df, n):
+        indices = list(indices)
+        load_id = secrets.token_hex(16)
+        chunk_batches = {i: self._chunk_batches(load_id, parts[i]) for i in indices}
+        df_batches = self._df_batches(load_id, df)
+        failed = self._send_to_indices(indices, lambda i: ("load_begin", load_id, n))
+        if failed:
+            self._abort_load(load_id, indices)
+            return [self.ports[i] for i in failed]
+        max_batches = max((len(b) for b in chunk_batches.values()), default=0)
+        for pos in range(max_batches):
+            active = [i for i in indices if pos < len(chunk_batches[i])]
+            failed = self._send_to_indices(
+                active, lambda i, p=pos: ("load_chunks", load_id, chunk_batches[i][p])
+            )
+            if failed:
+                self._abort_load(load_id, indices)
+                return [self.ports[i] for i in failed]
+        for batch in df_batches:
+            failed = self._send_to_indices(indices, lambda i, b=batch: ("load_df", load_id, b))
+            if failed:
+                self._abort_load(load_id, indices)
+                return [self.ports[i] for i in failed]
+        failed = self._send_to_indices(indices, lambda i: ("load_commit", load_id))
+        if failed:
+            self._abort_load(load_id, indices)
+            return [self.ports[i] for i in failed]
+        return []
 
     def load(self, chunks):
-        self.parts = [chunks[i::len(self.ports)] for i in range(len(self.ports))]
-        self.df, self.n = doc_freq(chunks), len(chunks)
-        self._scatter([("load", part, self.df, self.n) for part in self.parts])
+        with self._lock:
+            new_parts = [chunks[i::len(self.ports)] for i in range(len(self.ports))]
+            new_df, new_n = doc_freq(chunks), len(chunks)
+            indices = list(range(len(self.ports)))
+            failed_ports = []
+            failure = None
+            try:
+                failed_ports = self._load_selected(indices, new_parts, new_df, new_n)
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+            if failed_ports or failure is not None:
+                failed_text = failure if failure is not None else ", ".join(map(str, failed_ports))
+                if self._usable and self._has_index:
+                    rollback_failed, rollback_error = [], None
+                    try:
+                        rollback_failed = self._load_selected(indices, self.parts, self.df, self.n)
+                    except Exception as exc:
+                        rollback_error = f"{type(exc).__name__}: {exc}"
+                    if rollback_failed or rollback_error is not None:
+                        self._usable = False
+                        rollback_text = rollback_error if rollback_error is not None else ", ".join(map(str, rollback_failed))
+                        raise RuntimeError(
+                            f"failed to load ({failed_text}); rollback failed ({rollback_text}); cluster is unusable"
+                        )
+                    raise RuntimeError(f"failed to load ({failed_text}); restored previous index")
+                self._usable = False
+                raise RuntimeError(f"failed to load ({failed_text}); cluster is unusable")
+            self.parts, self.df, self.n = new_parts, new_df, new_n
+            self._has_index = True
+            self._usable = True
 
     def search(self, query, k=5):
-        replies = self._scatter([("search", query, k)] * len(self.ports))
-        hits = [h for r in replies.values() if r for h in r]
-        dead = [p for p, r in replies.items() if r is None]
-        return sorted(hits, reverse=True)[:k], dead            # global top-k is inside the union of shard top-k
+        _validate_search_args(query, k)
+        with self._lock:
+            if not self._usable:
+                raise RuntimeError("cluster is unusable after a failed load; reload or recreate it")
+            replies = self._scatter([("search", query, k)] * len(self.ports))
+            hits = [tuple(h) for r in replies.values() if r for h in r]
+            dead = [p for p, r in replies.items() if r is None]
+            return sorted(hits, reverse=True)[:k], dead            # global top-k is inside the union of shard top-k
 
     def kill(self, i):
-        self.procs[i].terminate(); self.procs[i].join()
+        with self._lock:
+            proc = self.procs[i]
+            if self._proc_alive(proc):
+                proc.terminate()
+            try:
+                proc.join()
+            except (ValueError, AssertionError):
+                pass
 
     def revive(self):
-        for i, proc in enumerate(self.procs):
-            if not proc.is_alive():
-                self.procs[i] = self._start(self.ports[i])
-                self._call(self.ports[i], ("load", self.parts[i], self.df, self.n))
+        with self._lock:
+            if not self._usable:
+                raise RuntimeError("cluster is unusable after a failed load; reload or recreate it")
+            failures = []
+            for i, proc in enumerate(self.procs):
+                if not self._proc_alive(proc):
+                    port = self.ports[i]
+                    old_proc = proc
+                    try:
+                        new_proc = self._start(port)
+                    except Exception as exc:
+                        failures.append((port, exc))
+                        continue
+                    self.procs[i] = new_proc
+                    try:
+                        failed = self._load_selected([i], self.parts, self.df, self.n)
+                        if failed:
+                            raise RuntimeError(f"failed to reload shard on port {port}")
+                    except Exception as exc:
+                        self._stop_and_close(new_proc)
+                        self.procs[i] = old_proc
+                        failures.append((port, exc))
+                    else:
+                        self._stop_and_close(old_proc)
+            if failures:
+                summary = "; ".join(f"port {p}: {type(e).__name__}: {e}" for p, e in failures)
+                raise RuntimeError(f"failed to reload shard(s): {summary}") from failures[0][1]
 
     def close(self):
-        for p in self.procs:
-            p.terminate(); p.join()
+        with self._lock:
+            for proc in self.procs:
+                try:
+                    alive = proc.is_alive()
+                except ValueError:
+                    continue
+                if alive:
+                    proc.terminate()
+                try:
+                    proc.join()
+                except (ValueError, AssertionError):
+                    pass
+                try:
+                    proc.close()
+                except ValueError:
+                    pass
