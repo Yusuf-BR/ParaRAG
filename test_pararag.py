@@ -357,6 +357,57 @@ class ClusterTests(unittest.TestCase):
         hits, dead = self.cluster.search("w1 w2 w3", 5)
         self.assertEqual(dead, [])
         self.assertEqual(hits, self.ref.search("w1 w2 w3", 5))
+    def test_interrupted_revive_stops_and_closes_replacement(self):
+        self.cluster.kill(0)
+        old_proc = self.cluster.procs[0]
+        started = []
+        original_start = self.cluster._start
+        def tracking_start(port):
+            proc = original_start(port)
+            started.append(proc)
+            return proc
+        def interrupted_load_selected(indices, parts, df, n):
+            raise KeyboardInterrupt()
+        with mock.patch.object(self.cluster, "_start", side_effect=tracking_start), \
+                mock.patch.object(self.cluster, "_load_selected", side_effect=interrupted_load_selected):
+            with self.assertRaises(KeyboardInterrupt):
+                self.cluster.revive()
+        self.assertEqual(len(started), 1)
+        with self.assertRaises(ValueError):
+            started[0].is_alive()
+        self.assertIs(self.cluster.procs[0], old_proc)
+        self.assertFalse(self.cluster.procs[0].is_alive())
+        self.assertTrue(self.cluster._usable)
+        hits, dead = self.cluster.search("w1 w2 w3", 5)
+        self.assertEqual(dead, [self.cluster.ports[0]])
+        self.assertTrue(set(hits) <= set(self.ref.search("w1 w2 w3", 400)))
+        self.cluster.revive()
+        hits, dead = self.cluster.search("w1 w2 w3", 5)
+        self.assertEqual(dead, [])
+        self.assertEqual(hits, self.ref.search("w1 w2 w3", 5))
+    def test_interrupted_revive_marks_unusable_if_replacement_cannot_be_closed(self):
+        self.cluster.kill(0)
+        old_proc = self.cluster.procs[0]
+        started = []
+        original_start = self.cluster._start
+        def tracking_start(port):
+            proc = original_start(port)
+            started.append(proc)
+            return proc
+        def interrupted_load_selected(indices, parts, df, n):
+            raise KeyboardInterrupt()
+        with mock.patch.object(self.cluster, "_start", side_effect=tracking_start), \
+                mock.patch.object(self.cluster, "_load_selected", side_effect=interrupted_load_selected), \
+                mock.patch.object(self.cluster, "_stop_and_close", side_effect=RuntimeError("cleanup failed")):
+            with self.assertRaises(KeyboardInterrupt):
+                self.cluster.revive()
+        self.assertEqual(len(started), 1)
+        self.assertTrue(self.cluster.procs[0] is started[0])
+        self.assertIsNot(self.cluster.procs[0], old_proc)
+        self.assertTrue(started[0].is_alive())
+        self.assertFalse(self.cluster._usable)
+        with self.assertRaises(RuntimeError):
+            self.cluster.search("w1", 1)
 
     def test_invalid_search_arguments_raise_before_scatter(self):
         cases = [
@@ -401,6 +452,82 @@ class LifecycleTests(unittest.TestCase):
             cluster.load(fake_chunks(20))
         with self.assertRaises(RuntimeError):
             cluster.search("w1 w2 w3", 5)
+    def test_interrupted_load_after_partial_commit_restores_previous_index(self):
+        cluster = Cluster(2, base_port=free_cluster_port(2), timeout=1.0)
+        self.addCleanup(cluster.close)
+        chunks = fake_chunks(40)
+        cluster.load(chunks)
+        ref = Index(chunks, doc_freq(chunks), len(chunks))
+        new_chunks = [(f"new{i}.pdf", 1, "newword") for i in range(40)]
+        original_scatter = cluster._scatter_pairs
+        interrupted = [False]
+        def interrupting_scatter(pairs):
+            pairs = list(pairs)
+            if not interrupted[0] and pairs and pairs[0][1][0] == "load_commit":
+                interrupted[0] = True
+                port, msg = pairs[0]
+                self.assertEqual(cluster._call(port, msg), "ok")
+                raise KeyboardInterrupt()
+            return original_scatter(pairs)
+        with mock.patch.object(cluster, "_scatter_pairs", side_effect=interrupting_scatter):
+            with self.assertRaises(KeyboardInterrupt):
+                cluster.load(new_chunks)
+        self.assertTrue(cluster._usable)
+        hits, dead = cluster.search("newword", 5)
+        self.assertEqual(dead, [])
+        self.assertEqual(hits, [])
+        hits, dead = cluster.search("w1 w2 w3", 5)
+        self.assertEqual(dead, [])
+        self.assertEqual(hits, ref.search("w1 w2 w3", 5))
+    def test_interrupted_load_marks_unusable_if_recovery_fails(self):
+        cluster = Cluster(2, base_port=free_cluster_port(2), timeout=1.0)
+        self.addCleanup(cluster.close)
+        chunks = fake_chunks(40)
+        cluster.load(chunks)
+        new_chunks = [(f"new{i}.pdf", 1, "newword") for i in range(40)]
+        original_scatter = cluster._scatter_pairs
+        interrupted = [False]
+        def interrupting_scatter(pairs):
+            pairs = list(pairs)
+            if not interrupted[0] and pairs and pairs[0][1][0] == "load_commit":
+                interrupted[0] = True
+                port, msg = pairs[0]
+                self.assertEqual(cluster._call(port, msg), "ok")
+                cluster.kill(1)
+                raise KeyboardInterrupt()
+            return original_scatter(pairs)
+        with mock.patch.object(cluster, "_scatter_pairs", side_effect=interrupting_scatter):
+            with self.assertRaises(KeyboardInterrupt):
+                cluster.load(new_chunks)
+        self.assertFalse(cluster._usable)
+        with self.assertRaises(RuntimeError):
+            cluster.search("w1", 1)
+    def test_interrupted_load_during_rollback_marks_unusable(self):
+        cluster = Cluster(2, base_port=free_cluster_port(2), timeout=1.0)
+        self.addCleanup(cluster.close)
+        chunks = fake_chunks(40)
+        cluster.load(chunks)
+        new_chunks = [(f"new{i}.pdf", 1, "newword") for i in range(40)]
+        original_scatter = cluster._scatter_pairs
+        phase = ["new"]
+        def interrupting_scatter(pairs):
+            pairs = list(pairs)
+            if pairs and pairs[0][1][0] == "load_commit":
+                if phase[0] == "new":
+                    phase[0] = "rollback"
+                    return {pairs[0][0]: "ok", pairs[1][0]: None}
+                if phase[0] == "rollback":
+                    phase[0] = "done"
+                    port, msg = pairs[0]
+                    self.assertEqual(cluster._call(port, msg), "ok")
+                    raise KeyboardInterrupt()
+            return original_scatter(pairs)
+        with mock.patch.object(cluster, "_scatter_pairs", side_effect=interrupting_scatter):
+            with self.assertRaises(KeyboardInterrupt):
+                cluster.load(new_chunks)
+        self.assertFalse(cluster._usable)
+        with self.assertRaises(RuntimeError):
+            cluster.search("w1", 1)
     def test_partial_thread_start_failure_rolls_back_load(self):
         cluster = Cluster(2, base_port=free_cluster_port(2), timeout=1.0)
         self.addCleanup(cluster.close)
@@ -437,6 +564,48 @@ class LifecycleTests(unittest.TestCase):
             Cluster(1, base_port=port, timeout=1.0)
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             pass
+    def test_startup_interruption_terminates_and_closes_child(self):
+        real_pipe = mp.Pipe
+        real_process = mp.Process
+        spawned = []
+        class InterruptingRecv:
+            def __init__(self, conn):
+                self._conn = conn
+            def poll(self, timeout=None):
+                raise KeyboardInterrupt()
+            def recv(self):
+                return self._conn.recv()
+            def close(self):
+                self._conn.close()
+        def interrupting_pipe(duplex=True):
+            recv_conn, send_conn = real_pipe(duplex=duplex)
+            return InterruptingRecv(recv_conn), send_conn
+        def tracking_process(*args, **kwargs):
+            proc = real_process(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+        port = free_port()
+        baseline_pids = {p.pid for p in mp.active_children()}
+        try:
+            with mock.patch.object(mp, "Process", tracking_process), \
+                    mock.patch.object(mp, "Pipe", interrupting_pipe):
+                with self.assertRaises(KeyboardInterrupt):
+                    Cluster(1, base_port=port, timeout=1.0)
+            new_children = [p for p in mp.active_children() if p.pid not in baseline_pids]
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(new_children, [])
+            with self.assertRaises(ValueError):
+                spawned[0].is_alive()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", port))
+        finally:
+            for proc in spawned:
+                try:
+                    if proc.is_alive():
+                        proc.terminate()
+                    proc.join()
+                except (ValueError, AssertionError):
+                    pass
     def test_constructor_failure_cleans_up_started_processes(self):
         started = []
         original_start = Cluster._start
@@ -486,6 +655,20 @@ class OversizedLoadTests(unittest.TestCase):
         self.assertEqual(dead, [])
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0][1], "last.pdf")
+    def test_oversized_search_response_returns_hits_without_dead_shard(self):
+        cluster = Cluster(1, base_port=free_port(), timeout=5.0)
+        self.addCleanup(cluster.close)
+        text = "needle " + ("x" * 6_000_000)
+        chunks = [("a.pdf", 1, text), ("b.pdf", 2, text)]
+        cluster.load(chunks)
+        hits, dead = cluster.search("needle", 2)
+        self.assertEqual(dead, [])
+        self.assertEqual({h[1] for h in hits}, {"a.pdf", "b.pdf"})
+        self.assertTrue(all(h[3] == text for h in hits))
+        self.assertTrue(cluster.procs[0].is_alive())
+        hits, dead = cluster.search("needle", 1)
+        self.assertEqual(dead, [])
+        self.assertEqual(len(hits), 1)
 
 class IngestTests(unittest.TestCase):
     def test_parallel_equals_serial_and_finds_the_planted_fact(self):

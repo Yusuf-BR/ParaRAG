@@ -1,7 +1,7 @@
 """The master: starts shards, spreads the corpus, scatters queries, gathers and merges answers."""
 import json, multiprocessing as mp, queue, secrets, socket, threading, time, traceback
 from net import MAX_MESSAGE_SIZE, encode_message, send_msg, recv_msg, ProtocolError
-from shard import serve, doc_freq, MAX_CHUNKS
+from shard import serve, doc_freq, MAX_CHUNKS, SEARCH_CHUNK_MARKER, SEARCH_ERROR_MARKER
 
 class _ScatterContext:
     def __init__(self, deadline):
@@ -64,22 +64,55 @@ class Cluster:
         except ValueError:
             pass
 
+    def _close_process_safely(self, proc):
+        try:
+            self._stop_and_close(proc)
+            if self._proc_alive(proc):
+                return False
+            try:
+                proc.is_alive()
+            except ValueError:
+                return True
+            except BaseException:
+                return False
+            try:
+                proc.close()
+            except (ValueError, AssertionError):
+                pass
+            except BaseException:
+                return False
+            try:
+                proc.is_alive()
+            except ValueError:
+                return True
+            except BaseException:
+                return False
+            return not self._proc_alive(proc)
+        except BaseException:
+            return False
+
     def _start(self, port):
         recv_conn, send_conn = mp.Pipe(duplex=False)
         proc = mp.Process(target=serve, args=(port, self.timeout, send_conn), daemon=True)
         try:
             proc.start()
-        except BaseException:
-            recv_conn.close()
             send_conn.close()
+        except BaseException:
+            try:
+                recv_conn.close()
+            except OSError:
+                pass
+            try:
+                send_conn.close()
+            except OSError:
+                pass
+            self._stop_and_close(proc)
             try:
                 proc.close()
             except ValueError:
                 pass
             raise
-        send_conn.close()
         ready = False
-        wait_error = None
         try:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -97,15 +130,19 @@ class Cluster:
                         except (EOFError, OSError):
                             ready = False
                     break
-        except Exception as exc:
-            wait_error = exc
-        finally:
             recv_conn.close()
-        if wait_error is None and ready and proc.is_alive():
-            return proc
+            if ready and proc.is_alive():
+                return proc
+        except BaseException as exc:
+            try:
+                recv_conn.close()
+            except OSError:
+                pass
+            self._stop_and_close(proc)
+            if isinstance(exc, Exception):
+                raise RuntimeError(f"shard on port {port} did not start") from exc
+            raise
         self._stop_and_close(proc)
-        if wait_error is not None:
-            raise RuntimeError(f"shard on port {port} did not start") from wait_error
         raise RuntimeError(f"shard on port {port} did not start")
 
     def _call(self, port, msg):
@@ -130,7 +167,28 @@ class Cluster:
             try:
                 s.settimeout(remaining("before sending message"))
                 send_msg(s, msg)
-                return recv_msg(s, timeout=remaining("before receiving reply"))
+                reply = recv_msg(s, timeout=remaining("before receiving reply"))
+                if not (isinstance(reply, (list, tuple)) and len(reply) == 4
+                        and reply[0] == SEARCH_CHUNK_MARKER):
+                    return reply
+                part, total, batch = reply[1], reply[2], reply[3]
+                if (not isinstance(part, int) or isinstance(part, bool)
+                        or not isinstance(total, int) or isinstance(total, bool)
+                        or part != 0 or total < 1 or total > MAX_CHUNKS
+                        or not isinstance(batch, list)):
+                    raise ProtocolError("invalid chunked search reply")
+                hits = list(batch)
+                for expected in range(1, total):
+                    frame = recv_msg(s, timeout=remaining("before receiving reply"))
+                    if not (isinstance(frame, (list, tuple)) and len(frame) == 4
+                            and frame[0] == SEARCH_CHUNK_MARKER
+                            and isinstance(frame[1], int) and not isinstance(frame[1], bool)
+                            and isinstance(frame[2], int) and not isinstance(frame[2], bool)
+                            and frame[1] == expected and frame[2] == total
+                            and isinstance(frame[3], list)):
+                        raise ProtocolError("invalid chunked search reply")
+                    hits.extend(frame[3])
+                return hits
             finally:
                 if ctx is not None:
                     with ctx.lock:
@@ -167,32 +225,45 @@ class Cluster:
         threads = [(port, threading.Thread(target=ask, args=(port, msg))) for port, msg in pairs]
         started = []
         start_failed = False
-        for port, t in threads:
-            try:
-                t.start()
-            except Exception:
-                traceback.print_exc()
-                start_failed = True
-                break
-            started.append((port, t))
-        if start_failed:
-            self._cancel_scatter(ctx)
-        deadline = ctx.deadline + 0.25
-        for _, t in started:
-            t.join(max(0.0, deadline - time.monotonic()))
-        if any(t.is_alive() for _, t in started):
-            self._cancel_scatter(ctx)
+        try:
+            for port, t in threads:
+                try:
+                    t.start()
+                except Exception:
+                    traceback.print_exc()
+                    start_failed = True
+                    break
+                started.append((port, t))
+            if start_failed:
+                self._cancel_scatter(ctx)
+            deadline = ctx.deadline + 0.25
             for _, t in started:
-                if t.is_alive():
-                    t.join()
-        replies = {port: None for port, _ in threads}
-        while True:
+                t.join(max(0.0, deadline - time.monotonic()))
+            if any(t.is_alive() for _, t in started):
+                self._cancel_scatter(ctx)
+                for _, t in started:
+                    if t.is_alive():
+                        t.join()
+            replies = {port: None for port, _ in threads}
+            while True:
+                try:
+                    port, result = out.get_nowait()
+                except queue.Empty:
+                    break
+                replies[port] = result
+            return replies
+        except BaseException:
             try:
-                port, result = out.get_nowait()
-            except queue.Empty:
-                break
-            replies[port] = result
-        return replies
+                self._cancel_scatter(ctx)
+            except BaseException:
+                pass
+            for _, t in threads:
+                try:
+                    if t.is_alive():
+                        t.join()
+                except BaseException:
+                    pass
+            raise
 
     def _scatter(self, msgs):
         """One thread per shard (waiting on sockets = I/O, so threads are enough). None = shard failed."""
@@ -255,61 +326,114 @@ class Cluster:
         load_id = secrets.token_hex(16)
         chunk_batches = {i: self._chunk_batches(load_id, parts[i]) for i in indices}
         df_batches = self._df_batches(load_id, df)
-        failed = self._send_to_indices(indices, lambda i: ("load_begin", load_id, n))
-        if failed:
-            self._abort_load(load_id, indices)
-            return [self.ports[i] for i in failed]
-        max_batches = max((len(b) for b in chunk_batches.values()), default=0)
-        for pos in range(max_batches):
-            active = [i for i in indices if pos < len(chunk_batches[i])]
-            failed = self._send_to_indices(
-                active, lambda i, p=pos: ("load_chunks", load_id, chunk_batches[i][p])
-            )
+        begun = False
+        try:
+            begun = True
+            failed = self._send_to_indices(indices, lambda i: ("load_begin", load_id, n))
             if failed:
                 self._abort_load(load_id, indices)
                 return [self.ports[i] for i in failed]
-        for batch in df_batches:
-            failed = self._send_to_indices(indices, lambda i, b=batch: ("load_df", load_id, b))
+            max_batches = max((len(b) for b in chunk_batches.values()), default=0)
+            for pos in range(max_batches):
+                active = [i for i in indices if pos < len(chunk_batches[i])]
+                failed = self._send_to_indices(
+                    active, lambda i, p=pos: ("load_chunks", load_id, chunk_batches[i][p])
+                )
+                if failed:
+                    self._abort_load(load_id, indices)
+                    return [self.ports[i] for i in failed]
+            for batch in df_batches:
+                failed = self._send_to_indices(indices, lambda i, b=batch: ("load_df", load_id, b))
+                if failed:
+                    self._abort_load(load_id, indices)
+                    return [self.ports[i] for i in failed]
+            failed = self._send_to_indices(indices, lambda i: ("load_commit", load_id))
             if failed:
                 self._abort_load(load_id, indices)
                 return [self.ports[i] for i in failed]
-        failed = self._send_to_indices(indices, lambda i: ("load_commit", load_id))
-        if failed:
-            self._abort_load(load_id, indices)
-            return [self.ports[i] for i in failed]
-        return []
+            return []
+        except BaseException:
+            if begun:
+                try:
+                    self._abort_load(load_id, indices)
+                except BaseException:
+                    pass
+            raise
+
+    def _try_restore(self, indices, parts, df, n):
+        try:
+            failed = self._load_selected(indices, parts, df, n)
+        except BaseException as exc:
+            return False, [], exc
+        return not failed, failed, None
+
+    def _recover_load_interruption(self, indices, old_parts, old_df, old_n, old_has_index, old_usable):
+        recovered = False
+        if old_usable and old_has_index:
+            recovered, _, _ = self._try_restore(indices, old_parts, old_df, old_n)
+        self._usable = False
+        self.parts = old_parts
+        self.df = old_df
+        self.n = old_n
+        self._has_index = old_has_index
+        self._usable = bool(recovered and old_usable and old_has_index)
 
     def load(self, chunks):
         with self._lock:
             new_parts = [chunks[i::len(self.ports)] for i in range(len(self.ports))]
             new_df, new_n = doc_freq(chunks), len(chunks)
             indices = list(range(len(self.ports)))
+            old_parts, old_df, old_n = self.parts, self.df, self.n
+            old_has_index, old_usable = self._has_index, self._usable
             failed_ports = []
             failure = None
             try:
                 failed_ports = self._load_selected(indices, new_parts, new_df, new_n)
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"
+            except BaseException:
+                try:
+                    self._recover_load_interruption(
+                        indices, old_parts, old_df, old_n, old_has_index, old_usable
+                    )
+                except BaseException:
+                    self._usable = False
+                raise
             if failed_ports or failure is not None:
                 failed_text = failure if failure is not None else ", ".join(map(str, failed_ports))
-                if self._usable and self._has_index:
-                    rollback_failed, rollback_error = [], None
-                    try:
-                        rollback_failed = self._load_selected(indices, self.parts, self.df, self.n)
-                    except Exception as exc:
-                        rollback_error = f"{type(exc).__name__}: {exc}"
-                    if rollback_failed or rollback_error is not None:
+                if old_usable and old_has_index:
+                    rollback_ok, rollback_failed, rollback_error = self._try_restore(
+                        indices, old_parts, old_df, old_n
+                    )
+                    if not rollback_ok:
                         self._usable = False
-                        rollback_text = rollback_error if rollback_error is not None else ", ".join(map(str, rollback_failed))
+                        if isinstance(rollback_error, BaseException) and not isinstance(rollback_error, Exception):
+                            raise rollback_error
+                        if rollback_error is not None:
+                            rollback_text = f"{type(rollback_error).__name__}: {rollback_error}"
+                        else:
+                            rollback_text = ", ".join(map(str, rollback_failed))
                         raise RuntimeError(
                             f"failed to load ({failed_text}); rollback failed ({rollback_text}); cluster is unusable"
                         )
                     raise RuntimeError(f"failed to load ({failed_text}); restored previous index")
                 self._usable = False
                 raise RuntimeError(f"failed to load ({failed_text}); cluster is unusable")
-            self.parts, self.df, self.n = new_parts, new_df, new_n
-            self._has_index = True
-            self._usable = True
+            try:
+                self._usable = False
+                self.parts = new_parts
+                self.df = new_df
+                self.n = new_n
+                self._has_index = True
+                self._usable = True
+            except BaseException:
+                try:
+                    self._recover_load_interruption(
+                        indices, old_parts, old_df, old_n, old_has_index, old_usable
+                    )
+                except BaseException:
+                    self._usable = False
+                raise
 
     def search(self, query, k=5):
         _validate_search_args(query, k)
@@ -317,6 +441,13 @@ class Cluster:
             if not self._usable:
                 raise RuntimeError("cluster is unusable after a failed load; reload or recreate it")
             replies = self._scatter([("search", query, k)] * len(self.ports))
+            errors = [
+                (p, r[1]) for p, r in replies.items()
+                if isinstance(r, (list, tuple)) and len(r) == 2 and r[0] == SEARCH_ERROR_MARKER
+            ]
+            if errors:
+                detail = "; ".join(f"port {p}: {msg}" for p, msg in errors)
+                raise RuntimeError(f"search failed: {detail}")
             hits = [tuple(h) for r in replies.values() if r for h in r]
             dead = [p for p, r in replies.items() if r is None]
             return sorted(hits, reverse=True)[:k], dead            # global top-k is inside the union of shard top-k
@@ -340,22 +471,36 @@ class Cluster:
                 if not self._proc_alive(proc):
                     port = self.ports[i]
                     old_proc = proc
+                    new_proc = None
                     try:
-                        new_proc = self._start(port)
-                    except Exception as exc:
-                        failures.append((port, exc))
-                        continue
-                    self.procs[i] = new_proc
-                    try:
-                        failed = self._load_selected([i], self.parts, self.df, self.n)
-                        if failed:
-                            raise RuntimeError(f"failed to reload shard on port {port}")
-                    except Exception as exc:
-                        self._stop_and_close(new_proc)
-                        self.procs[i] = old_proc
-                        failures.append((port, exc))
-                    else:
+                        try:
+                            new_proc = self._start(port)
+                        except Exception as exc:
+                            failures.append((port, exc))
+                            continue
+                        self.procs[i] = new_proc
+                        try:
+                            failed = self._load_selected([i], self.parts, self.df, self.n)
+                            if failed:
+                                raise RuntimeError(f"failed to reload shard on port {port}")
+                        except Exception as exc:
+                            if self._close_process_safely(new_proc):
+                                self.procs[i] = old_proc
+                            else:
+                                self._usable = False
+                            failures.append((port, exc))
+                            continue
                         self._stop_and_close(old_proc)
+                    except BaseException:
+                        try:
+                            if new_proc is not None:
+                                if self._close_process_safely(new_proc):
+                                    self.procs[i] = old_proc
+                                else:
+                                    self._usable = False
+                        except BaseException:
+                            self._usable = False
+                        raise
             if failures:
                 summary = "; ".join(f"port {p}: {type(e).__name__}: {e}" for p, e in failures)
                 raise RuntimeError(f"failed to reload shard(s): {summary}") from failures[0][1]

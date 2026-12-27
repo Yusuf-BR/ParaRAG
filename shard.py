@@ -1,11 +1,13 @@
 """A shard = a small TCP server that owns a slice of the corpus and searches it."""
 import heapq, math, os, re, socket, traceback
 from collections import Counter
-from net import DEFAULT_TIMEOUT, send_msg, recv_msg, ProtocolError
+from net import DEFAULT_TIMEOUT, MAX_MESSAGE_SIZE, encode_message, send_msg, recv_msg, ProtocolError
 
 MAX_CHUNKS = 10_000_000
 MAX_PAGE = 10_000_000
 MAX_LOAD_ID = 128
+SEARCH_CHUNK_MARKER = "__search_chunks__"
+SEARCH_ERROR_MARKER = "__search_error__"
 
 def tokens(text):
     return re.findall(r"\w+", text.lower())
@@ -138,6 +140,32 @@ class Index:
                 scored.append((s / norm, f, p, t))
         return heapq.nlargest(k, scored)
 
+def _search_reply_frames(hits):
+    item_sizes = [len(encode_message(hit)) for hit in hits]
+    plain_size = 2 + sum(item_sizes) + max(0, len(item_sizes) - 1)
+    if plain_size <= MAX_MESSAGE_SIZE and len(encode_message(hits)) <= MAX_MESSAGE_SIZE:
+        return [hits]
+    header_size = len(encode_message((SEARCH_CHUNK_MARKER, MAX_CHUNKS, MAX_CHUNKS, [])))
+    batches, current, estimated = [], [], header_size
+    for hit, size in zip(hits, item_sizes):
+        addition = size + (1 if current else 0)
+        if current and estimated + addition > MAX_MESSAGE_SIZE:
+            batches.append(current)
+            current, estimated = [hit], header_size + size
+        else:
+            current.append(hit)
+            estimated += addition
+    if current:
+        batches.append(current)
+    frames = []
+    total = len(batches)
+    for part, batch in enumerate(batches):
+        frame = (SEARCH_CHUNK_MARKER, part, total, batch)
+        if len(encode_message(frame)) > MAX_MESSAGE_SIZE:
+            return [(SEARCH_ERROR_MARKER, "search result hit exceeds maximum message size")]
+        frames.append(frame)
+    return frames
+
 def serve(port, timeout=DEFAULT_TIMEOUT, ready_conn=None):
     index = None
     staging = None
@@ -202,11 +230,15 @@ def serve(port, timeout=DEFAULT_TIMEOUT, ready_conn=None):
                             staging = None
                         reply = "ok"
                     elif cmd == "search":
-                        reply = index.search(*args) if index else []
+                        hits = index.search(*args) if index else []
+                        replies = _search_reply_frames(hits)
                     else:
                         raise ProtocolError(f"unknown command: {cmd!r}")
-                    conn.settimeout(timeout)
-                    send_msg(conn, reply)
+                    if cmd != "search":
+                        replies = [reply]
+                    for reply_part in replies:
+                        conn.settimeout(timeout)
+                        send_msg(conn, reply_part)
                 except (ProtocolError, OSError, EOFError):   # a bad/leaving/timed-out client must not kill the shard
                     pass
                 except Exception:
