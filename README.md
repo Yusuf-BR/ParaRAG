@@ -19,26 +19,94 @@ Without a Groq API key, the application still works as a document retrieval syst
 ## Architecture
 
 ```mermaid
+
+
 flowchart TB
-    subgraph ING["1. Parallel ingestion (multiprocessing)"]
-        PDF[PDF folder] --> W[Worker processes: extract and chunk]
+    PDF["PDF Folder"] --> MASTER["Master Process"]
+
+    subgraph INGEST["1. Parallel PDF Ingestion"]
+        MASTER --> POOL["multiprocessing.Pool"]
+        POOL --> WORKERS["Worker Processes"]
+        WORKERS --> EXTRACT["PyMuPDF Text Extraction"]
+        EXTRACT --> CHUNK["Text Cleaning and Overlapping Chunking"]
+        CHUNK --> RETURN["Extracted Chunks Returned to Master"]
     end
 
-    W -->|chunks| M[Master / Cluster]
+    RETURN --> MASTER
+    MASTER --> CORPUS["In-Memory Corpus"]
+    CORPUS --> DF["Compute Global Document Frequencies"]
+    CORPUS --> PARTITION["Round-Robin Chunk Partitioning"]
+    DF --> LOAD["Staged Index Loading"]
 
-    subgraph SH["2. Local shards (separate processes, TCP on 127.0.0.1)"]
-        S0[Shard 0 :5000]
-        S1[Shard 1 :5001]
-        SN[Shard N-1]
+    subgraph PROTOCOL["2. TCP Communication Protocol"]
+        LOAD --> BEGIN["load_begin"]
+        BEGIN --> BATCH["load_chunks / load_df"]
+        BATCH --> COMMIT["load_commit"]
+        BATCH -. "On failure" .-> ABORT["load_abort"]
+        ABORT --> ROLLBACK["Restore Previous Index"]
     end
 
-    M <-->|staged load / search| S0
-    M <-->|staged load / search| S1
-    M <-->|staged load / search| SN
+    subgraph CLUSTER["3. Local TCP Shard Cluster"]
+        S1["Shard 1"]
+        S2["Shard 2"]
+        SN["Shard N"]
+    end
 
-    U([User question]) --> M
-    M -->|merged top-k passages| G[Optional Groq LLM]
-    G --> A([Answer with source citations])
+    COMMIT --> S1
+    COMMIT --> S2
+    COMMIT --> SN
+
+    subgraph SHARDDETAIL["Inside Each Shard"]
+        INDEX["In-Memory Index"]
+        INDEX --> TF["Term Frequencies"]
+        INDEX --> IDF["Shared Global IDF"]
+        TF --> SCORE["TF-IDF-Style Scoring"]
+        IDF --> SCORE
+    end
+
+    S1 --> INDEX
+    S2 --> INDEX
+    SN --> INDEX
+
+    QUERY["User Query"] --> VALIDATE["Master Validates Query"]
+    VALIDATE --> SCATTER["Concurrent Scatter-Gather<br/>One Thread per Shard"]
+    SCATTER --> S1
+    SCATTER --> S2
+    SCATTER --> SN
+
+    SCORE --> LOCAL["Local Top-K Results"]
+    LOCAL --> GATHER["Master Collects Responses"]
+    GATHER --> MERGE["Merge and Globally Rank Results"]
+    MERGE --> STATUS["Global Top-K + Unreachable Shard Ports"]
+
+    subgraph RECOVERY["4. Failure Detection and Recovery"]
+        KILL["/kill"] --> DEAD["Shard Process Stopped"]
+        DEAD --> DEGRADED["Continue Searching Live Shards"]
+        DEGRADED --> STATUS
+
+        REVIVE["/revive"] --> RESTART["Start Replacement Process"]
+        RESTART --> READY["Readiness Signal via multiprocessing.Pipe"]
+        READY --> RELOAD["Reload Assigned Chunks and Global DF"]
+        RELOAD --> RESTORED["Recovered Shard Rejoins Cluster"]
+    end
+
+    STATUS --> OPTIONAL{"Groq API Key Configured?"}
+    OPTIONAL -->|Yes| LLM["Groq LLM Generation"]
+    OPTIONAL -->|No| DIRECT["Return Retrieved Passages"]
+    LLM --> ANSWER["Answer with Source References"]
+    DIRECT --> ANSWER
+
+    classDef process fill:#dbeafe,stroke:#2563eb,color:#172554
+    classDef storage fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef network fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef recovery fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+
+    class MASTER,POOL,WORKERS,EXTRACT,CHUNK,SCATTER,GATHER process
+    class CORPUS,INDEX,TF,IDF storage
+    class BEGIN,BATCH,COMMIT,ABORT,LOAD network
+    class KILL,DEAD,DEGRADED,REVIVE,RESTART,READY,RELOAD,RESTORED recovery
+
+
 ```
 
 The master computes corpus-wide term statistics, distributes chunks round-robin, and sends queries to all shards concurrently. Each shard owns an in-memory index and answers search requests from its local slice of the corpus. Shard readiness is signaled through a child-specific `multiprocessing.Pipe` created by the master; the master does not determine readiness by probing a TCP port.
