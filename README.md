@@ -1,139 +1,344 @@
-# ParaRAG
+# ParaRAG — Parallel and Distributed Retrieval-Augmented Generation
 
-Parallel and distributed Retrieval-Augmented Generation (RAG) over a folder of PDFs, in plain Python.
+**A Python implementation of parallel PDF ingestion and distributed information retrieval using multiprocessing, local TCP shard processes, and TF-IDF-style ranking.**
 
-PDFs are parsed by a pool of processes, the chunks are spread across TCP shard servers, and each question is searched on all shards at once. An LLM hosted on Groq can then write a cited answer from the best passages.
+ParaRAG explores how a document retrieval pipeline can be divided into independent processing and search workers. Instead of relying on a RAG framework, it implements the core mechanisms directly: PDF extraction, chunking, indexing, distributed search, result aggregation, and optional LLM-based answer generation.
 
-- **Parallel ingestion** with `multiprocessing`
-- **Sharded TF-IDF search** (scatter-gather) that ranks the same as a single index
-- **Fault tolerance:** a dead shard degrades results instead of crashing, and can be revived
-- **Damaged PDFs** are repaired by MuPDF when possible, skipped otherwise
+## Overview
+
+ParaRAG accepts a folder of PDF documents and builds a searchable corpus.
+
+Its pipeline has three main stages:
+
+1. **Parallel ingestion:** PDF files are processed using Python multiprocessing.
+2. **Distributed retrieval:** Text chunks are distributed across independent TCP shard processes on the local machine. Queries are sent concurrently, and the results are aggregated by a master process.
+3. **Answer generation:** Retrieved passages can optionally be sent to a Groq-hosted language model to generate an answer with source references.
+
+Without a Groq API key, the application still works as a document retrieval system and displays matching passages. The shards are separate processes, but they all run locally; there is no multi-machine deployment or replication layer.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    subgraph ING["1. Ingestion (process pool)"]
-        PDF[PDF folder] --> W["Workers: extract and chunk"]
+    subgraph ING["1. Parallel ingestion (multiprocessing)"]
+        PDF[PDF folder] --> W[Worker processes: extract and chunk]
     end
 
-    W -->|chunks| M["Master (Cluster)"]
+    W -->|chunks| M[Master / Cluster]
 
-    subgraph SH["2. Shards (one process each, TCP on 127.0.0.1)"]
-        S0["Shard 0 :5000"]
-        S1["Shard 1 :5001"]
-        SN["Shard N-1"]
+    subgraph SH["2. Local shards (separate processes, TCP on 127.0.0.1)"]
+        S0[Shard 0 :5000]
+        S1[Shard 1 :5001]
+        SN[Shard N-1]
     end
 
-    M <-->|load / search| S0
-    M <-->|load / search| S1
-    M <-->|load / search| SN
+    M <-->|staged load / search| S0
+    M <-->|staged load / search| S1
+    M <-->|staged load / search| SN
 
-    U([Question]) --> M
-    M -->|merged top 5| G["3. Generation (Groq LLM, optional)"]
-    G --> A([Answer with citations])
+    U([User question]) --> M
+    M -->|merged top-k passages| G[Optional Groq LLM]
+    G --> A([Answer with source citations])
 ```
 
-**Ingestion.** Each worker extracts one PDF at a time into chunks of 100 words with a 20-word overlap, per page. Table-of-contents pages are skipped. Processes are used because the work is CPU-bound and PyMuPDF does not support multithreaded use.
+The master computes corpus-wide term statistics, distributes chunks round-robin, and sends queries to all shards concurrently. Each shard owns an in-memory index and answers search requests from its local slice of the corpus. Shard readiness is signaled through a child-specific `multiprocessing.Pipe` created by the master; the master does not determine readiness by probing a TCP port.
 
-**Indexing.** The master deals chunks round-robin to the shards. Document frequencies are computed over the **whole corpus** and sent to every shard, so scores from different shards are comparable.
+All shard processes run on the same machine and bind to `127.0.0.1`. No remote-host or multi-machine mode is implemented.
 
-**Search.** The master queries all shards in parallel, one thread per shard (the work is I/O waiting). Each shard returns its top `k`, and the master merges them into the global top `k` (default 5). A chunk is scored as:
+## Core Components
 
+| Module | Responsibility |
+|---|---|
+| `main.py` | Application entry point and interactive CLI |
+| `ingest.py` | Multiprocessing PDF extraction and text chunking |
+| `master.py` | `Cluster` lifecycle, staged loading and rollback, shard readiness, concurrent scatter-gather search, result merging, and revive handling |
+| `shard.py` | Local TCP shard server, request validation, staged index loading, in-memory index construction, retrieval, and bounded search reply framing |
+| `net.py` | Length-prefixed TCP messaging using UTF-8 JSON, size limits, and total receive deadlines |
+| `generate.py` | Optional Groq-based answer generation |
+| `make_corpus.py` | Synthetic PDF corpus generation for tests and benchmarks |
+| `test_pararag.py` | Automated functional, protocol, lifecycle, and retrieval tests |
+| `bench.py` | Processing, ingestion, and search benchmarks |
+
+## Technical Implementation
+
+### 1. Parallel PDF Ingestion
+
+The ingestion stage uses Python's `multiprocessing.Pool` to distribute PDF extraction tasks across worker processes. Processes are used because PDF extraction and chunking are CPU-bound, and PyMuPDF does not support concurrent calls from multiple threads.
+
+PyMuPDF extracts text from each page. The extracted text is divided into overlapping chunks:
+
+- 100 words per chunk.
+- 80-word sliding step.
+- 20-word overlap between consecutive chunks.
+
+Each chunk retains its source filename, page number (1-based), and text. Pages that look like a table of contents or list of figures are skipped (the implementation skips a page when `text.count(". .") > 20`). PDFs that cannot be repaired or read are reported and skipped rather than stopping the rest of the corpus.
+
+`ingest.py` exposes both multiprocessing and serial modes; the CLI uses multiprocessing with the configured number of workers. Only `*.pdf` files directly inside the supplied folder are considered; subdirectories are not scanned.
+
+### 2. Distributed Indexing
+
+The master process distributes chunks across shard processes using round-robin partitioning (`chunks[i::n_shards]`).
+
+Before loading the shards, `doc_freq` is computed over the entire corpus. This global document-frequency table and the total chunk count are sent to every shard so that scores from different shards are directly comparable. Each shard keeps its own local chunk data and term-frequency information, while using the shared global IDF values.
+
+`Cluster.load()` uses staged loading across all shards:
+
+1. `load_begin` starts a staging transaction identified by a load ID.
+2. `load_chunks` and `load_df` send the shard's chunks and global document frequencies in bounded batches.
+3. `load_commit` atomically swaps the shard's staged index into place.
+4. `load_abort` discards staged data without changing the current index.
+
+The shard server also accepts a single-message `load` command, but `Cluster.load()` always uses the staged commands.
+
+Loading is coordinated by the master rather than being a single atomic transaction across all shards: each shard keeps its old index while data is staged and swaps in the new index when it receives `load_commit`. The master waits for every shard's commit reply. If a load fails at any stage, it aborts staging and attempts to restore the previously committed index on every shard by staging and committing that previous index again. If an initial load fails, rollback cannot be completed, or interruption recovery cannot be guaranteed, the cluster is marked unusable and refuses searches and revives until it is recreated or cleanly reloaded.
+
+### 3. TF-IDF-Style Retrieval
+
+Each shard maintains an in-memory index containing its prepared chunks, term counts, and a length normalization value. Text is tokenized into lowercased `\w+` tokens. Query terms are deduplicated and sorted before scoring so that results are deterministic.
+
+The scoring function uses:
+
+- Term frequency within a chunk.
+- Global document frequency.
+- Total number of chunks.
+- Chunk-length normalization.
+
+For a chunk containing query terms, the implementation uses:
+
+```text
+idf(w) = ln(1 + N / df(w))
+
+score(chunk) = (sum over matching query words w of
+                (1 + ln(tf(w))) * idf(w))
+               / max(sqrt(chunk token count), 1)
 ```
-score = Σ over query words in the chunk of (1 + ln tf) · ln(1 + N / df)  /  √(chunk length)
-```
 
-`tf`: occurrences in the chunk, `df`: chunks containing the word, `N`: total chunks.
+`tf` is the term frequency in the chunk, `df` is the number of corpus chunks containing the word, and `N` is the total number of chunks across all shards. The implementation uses this custom TF-IDF-style ranking formula rather than cosine similarity. A zero-length chunk is normalized with a denominator of 1.
 
-**Protocol.** Each TCP message is a 4-byte big-endian length header followed by a UTF-8 JSON payload, with a 10 MiB payload limit. Messages are validated before use: malformed JSON, unknown commands, invalid numeric ranges, and invalid Unicode text are rejected without crashing a shard. Searches use `search`; large search replies are split across multiple bounded continuation messages on the same connection and reassembled by the master so replies obey the same limit. The shard also accepts a single-message `load` command, but `Cluster.load()` always uses staged loading: `load_begin`, bounded `load_chunks` and `load_df` messages, `load_commit`, and `load_abort`.
+### 4. Scatter-Gather Search
 
-**Failures.** A shard that refuses the connection or does not answer before the timeout (2 s by default) is reported as unreachable. Loading uses per-shard staged commits rather than one atomic swap across all shards: each shard keeps its old index while data is staged and swaps in the new index when it receives `load_commit`. The master waits for every shard's commit reply; if a load fails at any stage, it aborts staging and rolls back by staging and committing the previously committed index on every shard. If an initial load fails or rollback cannot be completed, the cluster becomes unusable and refuses searches and revives until it is recreated or cleanly reloaded. `/revive` restarts dead shard processes and reloads their slice using the same staged loading path.
+When a user submits a query:
 
-## Getting started
+1. The master validates the query and `k`, then sends the search request to all shards concurrently (one thread per shard, using independent TCP connections).
+2. Each shard searches its local index.
+3. Each shard returns its local top-`k` results. If a reply is too large for one protocol message, the shard splits the hits into bounded continuation frames; the master reassembles them in order on the same connection.
+4. The master combines the results, sorts them, and returns the global top-`k` results plus a separate list of unreachable shard ports.
 
-Requires Python 3 (tested on 3.13). A [Groq API key](https://console.groq.com/keys) is optional.
+Local top-`k` aggregation is sufficient for global top-`k` ranking because every shard uses the same scoring function and corpus-wide IDF values. A search is bounded by a total deadline (2 seconds by default, shared across connection, sending, receiving, and continuation frames). If a shard is unreachable or times out, it is reported in the `dead` list while results from live shards are still returned. The CLI prints a degraded-mode warning when it displays results with dead shards.
+
+A single search hit that cannot fit within the protocol limit is reported by the shard as an explicit `__search_error__` message; the master treats that as a search failure rather than silently classifying the shard as merely unreachable.
+
+### 5. TCP Communication and Protocol
+
+The networking layer uses TCP sockets on localhost with a compact message format:
+
+- A 4-byte unsigned big-endian payload-length header.
+- A UTF-8 JSON payload.
+- A maximum payload size of 10 MiB per message.
+- Total receive deadlines rather than per-read deadlines.
+
+The protocol supports search requests and both single-message and staged loading commands. Messages are validated before use:
+
+- Malformed JSON, invalid UTF-8, lone surrogates, unknown commands, and invalid numeric ranges are rejected.
+- Chunk records must contain valid text, a positive page number, and valid text content.
+- Document-frequency entries must map valid text to positive integers not exceeding the declared corpus size.
+- Staged load IDs and command arguments are validated, and a bad or leaving client cannot crash the shard process.
+
+Search replies use a normal hit list, continuation frames marked `__search_chunks__` that include the frame index and total frame count, or an explicit `__search_error__` message when a single hit cannot fit. The master validates frame ordering and reassembles the hits. The protocol is intentionally local and is not authenticated or encrypted.
+
+### 6. Failure Simulation, Recovery, and Process Lifecycle
+
+The CLI includes commands to simulate shard failures and recover stopped processes.
+
+- `/kill <i>` terminates and joins shard process `i` (zero-based). Searches continue against the remaining live shards and report the dead port in the `dead` list, producing degraded results. Because there is no replication, the dead shard's chunks are unavailable until it is revived.
+- `/revive` starts replacement processes for dead shards using the same child-specific readiness pipe as initial startup, then reloads each dead shard's assigned corpus slice and the global document-frequency table through staged loading. On success, the old dead process handle is cleaned up. On reload failure or interruption, the master attempts to stop, join, and close the replacement process and restores the original dead-shard state when cleanup succeeds. If cleanup or state restoration cannot be guaranteed, the cluster is marked unusable. Interruptions during startup and revive propagate after cleanup.
+
+A shard that refuses a connection or does not answer within the timeout is reported as unreachable rather than crashing the operation. Search scatter workers are cancelled and joined on failure or interruption, and shard startup interruption terminates, joins, and closes spawned children and handles. A cluster marked unusable rejects search and revive operations with an error until it is recreated or cleanly reloaded.
+
+This demonstrates process-level failure handling, but does not provide replication, persistent recovery after the master exits, or protection against permanent data loss.
+
+### 7. Optional LLM Generation
+
+Retrieved passages can be sent to a Groq-hosted language model when `GROQ_API_KEY` is configured.
+
+The prompt instructs the model to answer using only the retrieved excerpts, cite sources as `[file p.N]`, say when the excerpts do not contain the answer, and answer in the language of the question. The CLI prints the generated answer after the retrieved passages.
+
+If no API key is configured, the application displays retrieved passages without generating an LLM answer. When a key is set, the user's question and the retrieved passage text are sent to Groq.
+
+## Technology Stack
+
+| Technology | Role |
+|---|---|
+| Python | Main implementation language |
+| multiprocessing | Parallel PDF ingestion and independent shard processes |
+| multiprocessing.Pipe | Child-specific shard readiness signaling |
+| threading | Concurrent communication with shards |
+| PyMuPDF | PDF text extraction and handling of damaged PDFs |
+| TCP sockets | Local communication between master and shards |
+| UTF-8 JSON | Message serialization on the length-prefixed protocol |
+| Custom TF-IDF-style scoring | Keyword-based document ranking |
+| Groq API | Optional answer generation |
+| python-dotenv | Loading optional Groq configuration from `.env` |
+| unittest | Automated testing |
+| FPDF2 | Synthetic PDF generation for tests and benchmarks |
+
+## Installation
+
+Requirements: Python 3 and pip.
 
 ```bash
 git clone https://github.com/Yusuf-BR/ParaRAG.git
 cd ParaRAG
+
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+```
+
+Activate the environment:
+
+**Windows PowerShell**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+**Linux / macOS**
+
+```bash
+source .venv/bin/activate
+```
+
+Install dependencies:
+
+```bash
 pip install -r requirements.txt
 ```
 
-To enable generated answers, copy the example file and set your key:
+The requirements file includes `pymupdf`, `groq`, `python-dotenv`, and `fpdf2`.
+
+## Configuration
+
+LLM generation is optional.
+
+Copy `.env.example` to `.env` in the project root and configure the optional Groq settings:
 
 ```bash
-cp .env.example .env             # Windows: copy .env.example .env
+cp .env.example .env
 ```
 
-| Variable | Required | Default |
-|---|---|---|
-| `GROQ_API_KEY` | No (without it, only passages are shown) | none |
-| `GROQ_MODEL` | No | `openai/gpt-oss-120b` |
+On Windows:
 
-## Usage
+```powershell
+copy .env.example .env
+```
+
+```env
+GROQ_API_KEY=your_api_key
+# GROQ_MODEL=openai/gpt-oss-120b
+```
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `GROQ_API_KEY` | No | none | Enables Groq answer generation |
+| `GROQ_MODEL` | No | `openai/gpt-oss-120b` | Groq model used for generated answers |
+
+Without `GROQ_API_KEY`, retrieval remains available and the CLI displays matching passages without calling Groq.
+
+## Running the Application
+
+Place PDF files directly inside a folder, then execute:
 
 ```bash
-python main.py <folder_with_pdfs> [n_workers]
+python main.py ./my_pdfs 4
 ```
 
-`n_workers` (default 4) sets both the number of ingestion processes and the number of shards.
+The second argument controls both the number of ingestion worker processes and the number of search shards. It defaults to four.
 
-```bash
-mkdir my_pdfs                    # put your PDFs here
-python main.py my_pdfs 4
-```
+The default shard ports are `5000` through `5000 + n_workers - 1` on `127.0.0.1`. They must be free when the cluster starts. If a default port is already in use, stop the conflicting service or change the `base_port` passed to `Cluster` in `master.py`.
 
-| Input | Effect |
-|---|---|
-| any text | Search, and answer if a key is set |
-| `/kill <i>` | Stop shard `i` (starting at 0) to simulate a failure |
-| `/revive` | Restart and reload dead shards |
-| `/quit` | Exit |
-
-No PDFs at hand? Generate a synthetic test corpus, then ask `zorblax protocol leader`:
+To generate a small synthetic corpus and try the planted fact:
 
 ```bash
 python -c "from make_corpus import make_corpus; make_corpus('my_pdfs')"
 ```
 
-## Tests and benchmarks
+Then run the application and ask `zorblax protocol leader`.
+
+### Interactive Commands
+
+| Command | Description |
+|---|---|
+| A non-empty text question | Searches the document corpus and optionally generates an answer |
+| `/kill 1` | Terminates shard 1 (shard indices start at zero) |
+| `/revive` | Restarts dead shards and reloads their assigned data |
+| `/quit` | Exits the application and closes the cluster |
+
+Search results show the score, source filename, page number, and a short excerpt. If a Groq API key is configured, the retrieved passages are also sent for optional answer generation.
+
+## Testing
+
+Run the automated tests:
 
 ```bash
 python -m unittest -v test_pararag
+```
+
+The test suite covers:
+
+- Equivalence between distributed retrieval and a single in-memory index.
+- Search behavior after a shard failure and recovery after reviving a shard.
+- Deterministic ranking across Python hash seeds and validation of search arguments.
+- Protocol framing, JSON validation, invalid Unicode handling, message size limits, partial reads, and total deadlines.
+- Chunked loading and chunked search replies that exceed a single large message.
+- Scatter worker cleanup, stalled workers, shard timeouts, and malformed client handling.
+- Parallel versus serial ingestion and handling of damaged PDFs.
+- Startup interruption cleanup, constructor failure cleanup, port reuse, staged load rollback, and interrupted load/revive recovery.
+
+## Benchmarking
+
+Run:
+
+```bash
 python bench.py
 ```
 
-The tests check that distributed search matches a single index, that killing and reviving shards works, that parallel ingestion matches serial, and that damaged PDFs are handled.
+The benchmark examines three areas:
 
-The benchmark measures serial vs. threads vs. processes (the GIL), ingestion speedup and efficiency, and search latency for 1, 2, 4 and 8 shards. It generates its corpus on the first run, and results depend on your machine.
+1. CPU-bound serial, threaded, and multiprocessing execution to illustrate the GIL and process-based parallelism.
+2. PDF ingestion performance with different process worker counts.
+3. Search latency with different shard counts, using 1, 2, 4, and 8 shards.
 
-## Project structure
+If the corpus is not already present, the benchmark generates a synthetic 120-document, 100-page corpus once into `bench_corpus_120x100` in the current directory, then compares serial and process ingestion and runs repeated queries against the sharded cluster. Benchmark results depend on hardware, operating-system process management, corpus size, startup effects, and runtime conditions. No universal speedup is claimed.
 
-| File | Role |
-|---|---|
-| `main.py` | Interactive command line |
-| `ingest.py` | PDF extraction and chunking |
-| `master.py` | `Cluster`: shard lifecycle, scatter-gather, merge |
-| `shard.py` | TCP shard server and TF-IDF index |
-| `net.py` | Length-prefixed message protocol |
-| `generate.py` | Answer generation with Groq |
-| `make_corpus.py` | Synthetic PDF generator |
-| `bench.py` | Benchmarks |
-| `test_pararag.py` | Tests |
+## Current Limitations
 
-## Limitations
+- All shard processes run on one machine and bind to localhost TCP. Multi-machine deployment is not implemented.
+- No replication is provided, so chunks belonging to a dead shard are temporarily unavailable until it is revived. The master's copy of the corpus is also in memory only.
+- Indexes are held in memory and rebuilt when the application starts. There is no persistent index storage or production deployment layer.
+- Retrieval is keyword-based using lowercased `\w+` tokens and a custom TF-IDF-style formula; it does not use semantic embeddings. Synonyms and cross-language queries may not match.
+- Scanned or image-only PDFs do not receive OCR processing and yield no text.
+- Only `*.pdf` files directly inside the specified folder are loaded; subfolders are not searched.
+- The TCP JSON protocol is unauthenticated and unencrypted. Keep the localhost ports private and do not expose them to an untrusted network.
+- Each individual message is limited to 10 MiB. Chunks and document frequencies are batched, but a single chunk or document-frequency entry that cannot fit within the limit is rejected rather than truncated. Large search replies are split into bounded continuation frames, and a single hit that cannot fit within the limit produces an explicit search error.
+- Loading uses per-shard staged commits with master-coordinated rollback rather than a distributed atomic transaction. If the master itself is killed mid-load, shards may be left at different stages until cleanly reloaded.
+- LLM generation requires a Groq API key and sends the question and retrieved passages to Groq; no local LLM is included.
 
-- All shards run on one machine. The JSON protocol avoids pickle code execution, but it is unauthenticated and unencrypted, so keep the localhost ports private and do not expose them to a network. Each individual message is limited to 10 MiB; chunks and document frequencies are batched, but a single chunk that cannot fit within the limit is rejected rather than truncated.
-- No replication: a dead shard's chunks are unavailable until revived.
-- Retrieval is keyword-based (no embeddings), so synonyms and cross-language queries may not match.
-- No OCR: scanned, image-only PDFs yield no text.
-- Only `*.pdf` files directly inside the folder are read (no subfolders).
-- The index is in memory and rebuilt at every start.
-- With a key set, your question and the retrieved passages are sent to Groq.
+## Future Improvements
 
-## Troubleshooting
+Potential extensions include:
 
-Shards use ports `5000` to `5000 + n_workers - 1`, which must be free. On macOS, AirPlay Receiver often occupies port 5000: disable it, or change `base_port` in `master.py`.
+- Persistent index storage.
+- Semantic retrieval and embedding-based ranking.
+- OCR support for scanned documents.
+- Multi-machine shard deployment.
+- Replication and stronger coordinated recovery mechanisms.
+- Authenticated or encrypted transport for non-local deployments.
+- Improved logging, monitoring, and benchmark methodology.
+- More comprehensive integration and failure-injection tests.
+
+These are proposed extensions, not currently implemented features.
+
+## Project Focus
+
+ParaRAG demonstrates practical concepts in parallel programming, distributed process coordination, TCP networking, information retrieval, fault handling, and retrieval-augmented generation.
+
+The emphasis is on understanding and implementing the underlying mechanisms rather than hiding them behind a high-level framework.
