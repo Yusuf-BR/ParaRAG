@@ -20,7 +20,10 @@ Without a Groq API key, the application still works as a document retrieval syst
 
 ```mermaid
 
+<<<<<<< HEAD
 
+=======
+>>>>>>> 8c4f93c21ce96c99e5956b535359e3c0fd1d5aa8
 flowchart TB
     PDF["PDF Folder"] --> MASTER["Master Process"]
 
@@ -105,7 +108,10 @@ flowchart TB
     class CORPUS,INDEX,TF,IDF storage
     class BEGIN,BATCH,COMMIT,ABORT,LOAD network
     class KILL,DEAD,DEGRADED,REVIVE,RESTART,READY,RELOAD,RESTORED recovery
+<<<<<<< HEAD
 
+=======
+>>>>>>> 8c4f93c21ce96c99e5956b535359e3c0fd1d5aa8
 
 ```
 
