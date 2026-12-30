@@ -19,11 +19,6 @@ Without a Groq API key, the application still works as a document retrieval syst
 ## Architecture
 
 ```mermaid
-
-<<<<<<< HEAD
-
-=======
->>>>>>> 8c4f93c21ce96c99e5956b535359e3c0fd1d5aa8
 flowchart TB
     PDF["PDF Folder"] --> MASTER["Master Process"]
 
@@ -108,11 +103,6 @@ flowchart TB
     class CORPUS,INDEX,TF,IDF storage
     class BEGIN,BATCH,COMMIT,ABORT,LOAD network
     class KILL,DEAD,DEGRADED,REVIVE,RESTART,READY,RELOAD,RESTORED recovery
-<<<<<<< HEAD
-
-=======
->>>>>>> 8c4f93c21ce96c99e5956b535359e3c0fd1d5aa8
-
 ```
 
 The master computes corpus-wide term statistics, distributes chunks round-robin, and sends queries to all shards concurrently. Each shard owns an in-memory index and answers search requests from its local slice of the corpus. Shard readiness is signaled through a child-specific `multiprocessing.Pipe` created by the master; the master does not determine readiness by probing a TCP port.
